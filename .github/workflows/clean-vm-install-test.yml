@@ -1,0 +1,301 @@
+name: Clean Windows VM Install Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub release tag to test"
+        required: true
+        default: "v0.9.3-beta"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  clean-windows-vm-test:
+    name: Clean Windows VM Install Test
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: "1. Environment & Release Asset Download (SHA-256 Verified)"
+        id: download
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'ygtdesk_clean_vm'
+          New-Item -ItemType Directory -Path $work -Force | Out-Null
+          "WORK_DIR=$work" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $tag = "${{ inputs.release_tag }}"
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $os = Get-CimInstance Win32_OperatingSystem
+          $cs = Get-CimInstance Win32_ComputerSystem
+          $ramGb = [math]::Round($cs.TotalPhysicalMemory / 1GB, 2)
+          $vmInfo = "$($os.Caption) | Version $($os.Version) (Build $($os.BuildNumber)) | $($cs.NumberOfLogicalProcessors) vCPU | $ramGb GB RAM"
+          Write-Host "VM_INFO: $vmInfo"
+          "VM_INFO=$vmInfo" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $baseUrl = "https://github.com/yoguzhan99-glitch/YGTDesk-Releases/releases/download/$tag"
+          $installerPath = Join-Path $work 'YGTDeskSetup.exe'
+          $checksumsPath = Join-Path $work 'checksums.txt'
+
+          Write-Host "Downloading $tag assets from GitHub Releases..."
+          Invoke-WebRequest -Uri "$baseUrl/YGTDeskSetup.exe" -OutFile $installerPath -UseBasicParsing
+          Invoke-WebRequest -Uri "$baseUrl/checksums.txt" -OutFile $checksumsPath -UseBasicParsing
+
+          $actualSha = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksumLine = Get-Content -Path $checksumsPath | Where-Object { $_ -match 'YGTDeskSetup\.exe' } | Select-Object -First 1
+          $expectedSha = ''
+          if ($checksumLine -match '([0-9a-fA-F]{64})') {
+            $expectedSha = $Matches[1].ToLowerInvariant()
+          }
+
+          Write-Host "Expected SHA-256: $expectedSha"
+          Write-Host "Actual   SHA-256: $actualSha"
+
+          if (-not $expectedSha -or $actualSha -ne $expectedSha) {
+            "SHA256_STATUS=FAIL" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "INSTALLER_SHA256=$actualSha" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            throw "SHA-256 mismatch! Expected=$expectedSha Actual=$actualSha"
+          }
+
+          "SHA256_STATUS=PASS" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "INSTALLER_SHA256=$actualSha" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "SHA-256 verified successfully."
+
+      - name: "2. Silent Install (YGTDeskSetup.exe + YGTDeskService)"
+        id: install
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $testStartUtc = (Get-Date).ToUniversalTime().ToString('o')
+          "TEST_START_UTC=$testStartUtc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $installerPath = Join-Path $env:WORK_DIR 'YGTDeskSetup.exe'
+          $installLog = Join-Path $env:WORK_DIR 'install.log'
+
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          $proc = Start-Process -FilePath $installerPath -ArgumentList @(
+            '/VERYSILENT',
+            '/SUPPRESSMSGBOXES',
+            '/NORESTART',
+            '/TASKS="installservice"',
+            "/LOG=$installLog"
+          ) -Wait -PassThru
+          $sw.Stop()
+
+          $exitCode = $proc.ExitCode
+          $durationSec = [math]::Round($sw.Elapsed.TotalSeconds, 2)
+          $targetDir = 'C:\Program Files\YGTDesk'
+          $targetExe = Join-Path $targetDir 'YGTDesk.exe'
+          $binExists = Test-Path $targetExe
+
+          Write-Host "INSTALL_EXIT_CODE=$exitCode"
+          Write-Host "INSTALL_DURATION_SEC=$durationSec"
+          Write-Host "BINARY_EXISTS=$binExists ($targetExe)"
+
+          if (Test-Path $targetDir) {
+            Write-Host "=== Installed Files ($targetDir) ==="
+            Get-ChildItem -Path $targetDir | ForEach-Object {
+              Write-Host ("  {0,-32} {1,12} bytes" -f $_.Name, $_.Length)
+            }
+          }
+
+          Write-Host "=== Firewall Rule Check ==="
+          $fwOut = & netsh.exe advfirewall firewall show rule name="YGTDesk (TCP 8000)" 2>&1
+          $fwText = ($fwOut | Out-String).Trim()
+          Write-Host $fwText
+          $fwPresent = $fwText -match 'YGTDesk \(TCP 8000\)'
+
+          "INSTALL_EXIT_CODE=$exitCode" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "INSTALL_DURATION_SEC=$durationSec" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "BINARY_EXISTS=$binExists" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "FIREWALL_RULE_PRESENT=$fwPresent" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          if ($exitCode -ne 0 -or -not $binExists) {
+            exit 1
+          }
+
+      - name: "3. Service & Process Verification (RAM/CPU 3x Sampling)"
+        id: verify
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Write-Host "Waiting 10 seconds for YGTDeskService stabilization..."
+          Start-Sleep -Seconds 10
+
+          $svc = Get-Service -Name 'YGTDeskService' -ErrorAction SilentlyContinue
+          $svcStatus = if ($svc) { $svc.Status.ToString() } else { 'NOT_FOUND' }
+          $svcStartType = if ($svc) { $svc.StartType.ToString() } else { 'N/A' }
+          Write-Host "SERVICE_STATUS=$svcStatus (StartType=$svcStartType)"
+
+          $metricsPath = Join-Path $env:WORK_DIR 'metrics.txt'
+          $samples = @()
+          $lastCount = 0
+
+          for ($i = 1; $i -le 3; $i++) {
+            $ts = (Get-Date).ToUniversalTime().ToString('HH:mm:ss')
+            $procs = @(Get-Process -Name 'YGTDesk*' -ErrorAction SilentlyContinue)
+            $lastCount = $procs.Count
+            if ($procs.Count -eq 0) {
+              $line = "Sample $i [$ts UTC]: No running YGTDesk* processes"
+              Write-Host $line
+              $samples += $line
+            } else {
+              foreach ($p in $procs) {
+                $wsMb = [math]::Round($p.WorkingSet64 / 1MB, 2)
+                $pmMb = [math]::Round($p.PrivateMemorySize64 / 1MB, 2)
+                $cpuSec = if ($null -ne $p.CPU) { [math]::Round($p.CPU, 3) } else { 0 }
+                $line = "Sample $i [$ts UTC]: $($p.ProcessName) (PID=$($p.Id)) | RAM=${wsMb} MB (Private=${pmMb} MB) | CPU=${cpuSec}s | Handles=$($p.HandleCount)"
+                Write-Host $line
+                $samples += $line
+              }
+            }
+            if ($i -lt 3) {
+              Start-Sleep -Seconds 5
+            }
+          }
+
+          $samples | Out-File -FilePath $metricsPath -Encoding utf8
+          "SERVICE_STATUS=$svcStatus" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SERVICE_START_TYPE=$svcStartType" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PROCESS_COUNT=$lastCount" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          if ($svcStatus -ne 'Running') {
+            Write-Host "=== sc.exe queryex YGTDeskService ==="
+            & sc.exe queryex YGTDeskService
+            exit 1
+          }
+
+      - name: "4. Crash & Missing DLL Check (Windows Event Log)"
+        id: eventlog
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $since = (Get-Date).AddMinutes(-5)
+          if ($env:TEST_START_UTC) {
+            try {
+              $parsed = [DateTime]::Parse($env:TEST_START_UTC).ToLocalTime()
+              if ($parsed -gt $since) { $since = $parsed }
+            } catch {}
+          }
+
+          $matched = @()
+          foreach ($logName in @('Application', 'System')) {
+            try {
+              $events = Get-WinEvent -FilterHashtable @{
+                LogName   = $logName
+                Level     = @(1, 2)
+                StartTime = $since
+              } -ErrorAction SilentlyContinue
+              foreach ($ev in $events) {
+                $msg = ($ev.Message -replace '\s+', ' ').Trim()
+                $provider = $ev.ProviderName
+                if ($msg -match 'YGTDesk|0xc0000135|VCRUNTIME|MSVCP|api-ms-win' -or
+                    (($provider -match 'Application Error|Windows Error Reporting') -and $msg -match 'YGTDesk')) {
+                  $matched += "[$logName][$($ev.TimeCreated.ToString('HH:mm:ss'))][$provider][ID=$($ev.Id)] $msg"
+                }
+              }
+            } catch {
+              Write-Host "Event query warning ($logName): $($_.Exception.Message)"
+            }
+          }
+
+          $errFile = Join-Path $env:WORK_DIR 'event_errors.txt'
+          if ($matched.Count -eq 0) {
+            "None (0 YGTDesk / crash / missing-DLL errors in Application or System logs)" | Out-File -FilePath $errFile -Encoding utf8
+          } else {
+            $matched | Out-File -FilePath $errFile -Encoding utf8
+          }
+
+          Write-Host "EVENT_ERROR_COUNT=$($matched.Count)"
+          Get-Content -Path $errFile | ForEach-Object { Write-Host "  $_" }
+
+          "EVENT_ERROR_COUNT=$($matched.Count)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          if ($matched.Count -gt 0) {
+            exit 1
+          }
+
+      - name: "5. Generate Report & Summary"
+        if: always()
+        id: report
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $shaOk = ($env:SHA256_STATUS -eq 'PASS')
+          $instOk = ($env:INSTALL_EXIT_CODE -eq '0' -and $env:BINARY_EXISTS -eq 'True')
+          $svcOk = ($env:SERVICE_STATUS -eq 'Running')
+          $evOk = ($env:EVENT_ERROR_COUNT -eq '0')
+
+          $verdict = if ($shaOk -and $instOk -and $svcOk -and $evOk) { 'PASS' } else { 'FAIL' }
+          "OVERALL_VERDICT=$verdict" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $metricsBlock = if (Test-Path (Join-Path $env:WORK_DIR 'metrics.txt')) {
+            (Get-Content (Join-Path $env:WORK_DIR 'metrics.txt') -Raw).TrimEnd()
+          } else {
+            "Metrics not collected"
+          }
+          $eventsBlock = if (Test-Path (Join-Path $env:WORK_DIR 'event_errors.txt')) {
+            (Get-Content (Join-Path $env:WORK_DIR 'event_errors.txt') -Raw).TrimEnd()
+          } else {
+            "Event log check did not run"
+          }
+
+          $report = @"
+          ========================================================================
+          YGTDesk Clean Windows VM Test Report ($($env:RELEASE_TAG))
+          ========================================================================
+          VERDICT              : $verdict
+          Timestamp (UTC)      : $((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')) UTC
+          VM Environment       : $($env:VM_INFO)
+          SHA-256 Status       : $($env:SHA256_STATUS) ($($env:INSTALLER_SHA256))
+          Install Exit Code    : $($env:INSTALL_EXIT_CODE)
+          Install Duration (s) : $($env:INSTALL_DURATION_SEC)
+          Binary Installed     : $($env:BINARY_EXISTS) (C:\Program Files\YGTDesk\YGTDesk.exe)
+          Firewall Rule        : $($env:FIREWALL_RULE_PRESENT) (YGTDesk (TCP 8000))
+          YGTDeskService       : $($env:SERVICE_STATUS) (StartType=$($env:SERVICE_START_TYPE))
+          Active YGTDesk Procs : $($env:PROCESS_COUNT)
+          Event Log Errors     : $($env:EVENT_ERROR_COUNT)
+
+          --- Process RAM / CPU Telemetry (3x 5s Samples) ---
+          $metricsBlock
+
+          --- Event Log (Application & System Critical/Error) ---
+          $eventsBlock
+          ========================================================================
+          "@
+
+          $reportPath = Join-Path $env:WORK_DIR 'sandbox_report.txt'
+          $report | Out-File -FilePath $reportPath -Encoding utf8
+          Write-Host $report
+
+          $summaryHeader = "## YGTDesk Clean Windows VM Test — **$verdict**`n`n"
+          ($summaryHeader + '```text' + "`n" + $report + "`n" + '```') | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+          if ($verdict -ne 'PASS') {
+            $installLog = Join-Path $env:WORK_DIR 'install.log'
+            if (Test-Path $installLog) {
+              Write-Host "=== Tail of install.log ==="
+              Get-Content -Path $installLog -Tail 80 | ForEach-Object { Write-Host $_ }
+            }
+          }
+
+      - name: "6. Upload Report & Install Log Artifact"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ygtdesk-clean-vm-report
+          path: |
+            ${{ runner.temp }}/ygtdesk_clean_vm/sandbox_report.txt
+            ${{ runner.temp }}/ygtdesk_clean_vm/install.log
+          if-no-files-found: warn
+
+      - name: "7. Enforce Verdict"
+        if: always()
+        run: |
+          if ($env:OVERALL_VERDICT -ne 'PASS') {
+            Write-Error "Clean Windows VM test FAILED (OVERALL_VERDICT=$($env:OVERALL_VERDICT))"
+            exit 1
+          }
+          Write-Host "Clean Windows VM test PASSED."
