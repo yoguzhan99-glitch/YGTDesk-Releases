@@ -1,0 +1,327 @@
+name: Clean Android Emulator Install Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub release tag to test"
+        required: true
+        default: "v0.9.3-beta"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  android-clean-emulator-test:
+    name: Clean Android 14 Emulator Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: "1. Enable KVM & Download Release APK (SHA-256 Verified)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm || true
+          fi
+
+          WORK_DIR="${RUNNER_TEMP}/ygtdesk_android_vm"
+          mkdir -p "$WORK_DIR"
+          TAG="${{ inputs.release_tag }}"
+
+          echo "WORK_DIR=$WORK_DIR" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+
+          CPU_INFO="$(nproc) vCPU"
+          RAM_INFO="$(awk '/MemTotal/ {printf "%.2f GB RAM", $2/1024/1024}' /proc/meminfo)"
+          KVM_INFO="$(ls -l /dev/kvm 2>/dev/null || echo 'no /dev/kvm')"
+          VM_HOST="$(lsb_release -ds 2>/dev/null || uname -sr) | $CPU_INFO | $RAM_INFO"
+          echo "RUNNER_HOST: $VM_HOST | KVM: $KVM_INFO"
+          echo "RUNNER_HOST=$VM_HOST" >> "$GITHUB_ENV"
+
+          echo "Downloading $TAG APK and checksums.txt..."
+          gh release download "$TAG" \
+            --repo yoguzhan99-glitch/YGTDesk-Releases \
+            -p "YGTDesk-release.apk" \
+            -p "checksums.txt" \
+            --dir "$WORK_DIR"
+
+          ACTUAL_SHA="$(sha256sum "$WORK_DIR/YGTDesk-release.apk" | awk '{print tolower($1)}')"
+          EXPECTED_SHA="$(grep -E 'YGTDesk-release\.apk' "$WORK_DIR/checksums.txt" | grep -oE '[0-9a-fA-F]{64}' | head -n1 | tr '[:upper:]' '[:lower:]')"
+          APK_SIZE="$(stat -c%s "$WORK_DIR/YGTDesk-release.apk")"
+
+          echo "APK Size        : $APK_SIZE bytes"
+          echo "Expected SHA-256: $EXPECTED_SHA"
+          echo "Actual   SHA-256: $ACTUAL_SHA"
+          echo "APK_SIZE=$APK_SIZE" >> "$GITHUB_ENV"
+          echo "APK_SHA256=$ACTUAL_SHA" >> "$GITHUB_ENV"
+
+          if [ -z "$EXPECTED_SHA" ] || [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "SHA256_STATUS=FAIL" >> "$GITHUB_ENV"
+            echo "::error::APK SHA-256 mismatch!"
+            exit 1
+          fi
+
+          echo "SHA256_STATUS=PASS" >> "$GITHUB_ENV"
+          echo "APK SHA-256 verified successfully."
+
+      - name: "2. Extract Package & Launchable Activity (aapt2)"
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          AAPT2="$(ls -1v "$SDK_ROOT"/build-tools/*/aapt2 2>/dev/null | tail -n1 || true)"
+          if [ -z "$AAPT2" ] || [ ! -x "$AAPT2" ]; then
+            echo "::error::aapt2 binary not found under $SDK_ROOT/build-tools"
+            exit 1
+          fi
+
+          echo "Using aapt2: $AAPT2"
+          BADGING="$("$AAPT2" dump badging "$WORK_DIR/YGTDesk-release.apk")"
+          PKG_LINE="$(echo "$BADGING" | grep -m1 '^package:')"
+          ACT_LINE="$(echo "$BADGING" | grep -m1 '^launchable-activity:')"
+
+          PACKAGE_NAME="$(echo "$PKG_LINE" | sed -n "s/.*name='\([^']*\)'.*/\1/p")"
+          APK_VERSION_CODE="$(echo "$PKG_LINE" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")"
+          APK_VERSION_NAME="$(echo "$PKG_LINE" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")"
+          LAUNCHABLE_ACTIVITY="$(echo "$ACT_LINE" | sed -n "s/.*name='\([^']*\)'.*/\1/p")"
+
+          echo "PACKAGE_NAME=$PACKAGE_NAME"
+          echo "LAUNCHABLE_ACTIVITY=$LAUNCHABLE_ACTIVITY"
+          echo "APK_VERSION_NAME=$APK_VERSION_NAME"
+          echo "APK_VERSION_CODE=$APK_VERSION_CODE"
+
+          if [ -z "$PACKAGE_NAME" ] || [ -z "$LAUNCHABLE_ACTIVITY" ]; then
+            echo "::error::Failed to extract PACKAGE_NAME or LAUNCHABLE_ACTIVITY from aapt2 output."
+            exit 1
+          fi
+
+          {
+            echo "PACKAGE_NAME=$PACKAGE_NAME"
+            echo "LAUNCHABLE_ACTIVITY=$LAUNCHABLE_ACTIVITY"
+            echo "APK_VERSION_NAME=$APK_VERSION_NAME"
+            echo "APK_VERSION_CODE=$APK_VERSION_CODE"
+          } >> "$GITHUB_ENV"
+
+      - name: "3. Prepare Android Emulator Test Script"
+        run: |
+          cat <<'EOF' > "$WORK_DIR/run_android_test.sh"
+          #!/usr/bin/env bash
+          set +e
+
+          WORK_DIR="${WORK_DIR:?}"
+          APK_PATH="$WORK_DIR/YGTDesk-release.apk"
+          MEM_FILE="$WORK_DIR/mem_samples.txt"
+          CRASH_FILE="$WORK_DIR/crash_errors.txt"
+          LOGCAT_FILE="$WORK_DIR/logcat_full.txt"
+          SCREEN_FILE="$WORK_DIR/emulator_screen.png"
+          REPORT_FILE="$WORK_DIR/android_sandbox_report.txt"
+          RESULTS_ENV="$WORK_DIR/results.env"
+
+          ANDROID_REL="$(adb shell getprop ro.build.version.release | tr -d '\r')"
+          ANDROID_SDK="$(adb shell getprop ro.build.version.sdk | tr -d '\r')"
+          EMU_MODEL="$(adb shell getprop ro.product.model | tr -d '\r')"
+          EMU_ABI="$(adb shell getprop ro.product.cpu.abi | tr -d '\r')"
+          EMU_RAM_KB="$(adb shell cat /proc/meminfo | awk '/MemTotal/ {print $2}' | tr -d '\r')"
+          EMU_RAM_MB="$(awk -v kb="${EMU_RAM_KB:-0}" 'BEGIN {printf "%.0f", kb/1024}')"
+          EMU_INFO="Android $ANDROID_REL (API $ANDROID_SDK) | Model=$EMU_MODEL | ABI=$EMU_ABI | GuestRAM=${EMU_RAM_MB} MB"
+          echo "EMULATOR_INFO: $EMU_INFO"
+
+          adb logcat -c
+
+          START_MS="$(date +%s%3N)"
+          INSTALL_OUT="$(adb install -r "$APK_PATH" 2>&1)"
+          INSTALL_EXIT_CODE=$?
+          END_MS="$(date +%s%3N)"
+          INSTALL_DURATION_SEC="$(awk -v s="$START_MS" -v e="$END_MS" 'BEGIN {printf "%.2f", (e-s)/1000.0}')"
+          echo "INSTALL_EXIT_CODE=$INSTALL_EXIT_CODE | INSTALL_DURATION_SEC=$INSTALL_DURATION_SEC"
+          echo "$INSTALL_OUT"
+
+          AM_OUT="$(adb shell am start -W -n "$PACKAGE_NAME/$LAUNCHABLE_ACTIVITY" 2>&1)"
+          AM_EXIT=$?
+          echo "=== am start output ==="
+          echo "$AM_OUT"
+
+          AM_START_OK="False"
+          if [ "$AM_EXIT" -eq 0 ] && echo "$AM_OUT" | grep -qiE 'Status:\s*ok'; then
+            AM_START_OK="True"
+          fi
+          LAUNCH_TOTAL_MS="$(echo "$AM_OUT" | sed -n 's/.*TotalTime:\s*\([0-9]*\).*/\1/p' | head -n1)"
+          [ -z "$LAUNCH_TOTAL_MS" ] && LAUNCH_TOTAL_MS="N/A"
+
+          echo "Waiting 8 seconds for Compose UI & background stabilization..."
+          sleep 8
+
+          INITIAL_PID="$(adb shell pidof "$PACKAGE_NAME" 2>/dev/null | tr -d '\r' | awk '{print $1}')"
+          PROCESS_ALIVE="False"
+          if [ -n "$INITIAL_PID" ]; then
+            PROCESS_ALIVE="True"
+          fi
+          echo "INITIAL_PID=${INITIAL_PID:-NONE} PROCESS_ALIVE=$PROCESS_ALIVE"
+
+          : > "$MEM_FILE"
+          PID_STABLE="True"
+          MEM_SAMPLES_OK="True"
+
+          for i in 1 2 3; do
+            TS="$(date -u '+%H:%M:%S')"
+            CUR_PID="$(adb shell pidof "$PACKAGE_NAME" 2>/dev/null | tr -d '\r' | awk '{print $1}')"
+            if [ -z "$CUR_PID" ]; then
+              PID_STABLE="False"
+              MEM_SAMPLES_OK="False"
+              LINE="Sample $i [$TS UTC]: PROCESS DEAD (pidof empty)"
+              echo "$LINE" | tee -a "$MEM_FILE"
+            else
+              if [ -n "$INITIAL_PID" ] && [ "$CUR_PID" != "$INITIAL_PID" ]; then
+                PID_STABLE="False"
+              fi
+              MEM_RAW="$(adb shell dumpsys meminfo "$PACKAGE_NAME" 2>/dev/null | tr -d '\r')"
+              TOTAL_LINE="$(echo "$MEM_RAW" | grep -m1 -E 'TOTAL PSS:|TOTAL:')"
+              PSS_KB="$(echo "$TOTAL_LINE" | sed -n 's/.*TOTAL PSS:[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
+              RSS_KB="$(echo "$TOTAL_LINE" | sed -n 's/.*TOTAL RSS:[[:space:]]*\([0-9][0-9]*\).*/\1/p')"
+              if [ -z "$PSS_KB" ]; then
+                PSS_KB="$(echo "$TOTAL_LINE" | awk '/TOTAL:/ {print $2}')"
+              fi
+              if [ -z "$PSS_KB" ]; then
+                MEM_SAMPLES_OK="False"
+                LINE="Sample $i [$TS UTC]: PID=$CUR_PID | RAM parse failed"
+              else
+                PSS_MB="$(awk -v kb="$PSS_KB" 'BEGIN {printf "%.2f", kb/1024.0}')"
+                if [ -n "$RSS_KB" ]; then
+                  RSS_MB="$(awk -v kb="$RSS_KB" 'BEGIN {printf "%.2f", kb/1024.0}')"
+                  LINE="Sample $i [$TS UTC]: $PACKAGE_NAME (PID=$CUR_PID) | TOTAL PSS=${PSS_MB} MB (${PSS_KB} KB) | TOTAL RSS=${RSS_MB} MB (${RSS_KB} KB)"
+                else
+                  LINE="Sample $i [$TS UTC]: $PACKAGE_NAME (PID=$CUR_PID) | TOTAL PSS=${PSS_MB} MB (${PSS_KB} KB)"
+                fi
+              fi
+              echo "$LINE" | tee -a "$MEM_FILE"
+            fi
+            if [ "$i" -lt 3 ]; then
+              sleep 5
+            fi
+          done
+
+          adb exec-out screencap -p > "$SCREEN_FILE"
+          SCREEN_BYTES=0
+          if [ -f "$SCREEN_FILE" ]; then
+            SCREEN_BYTES="$(stat -c%s "$SCREEN_FILE")"
+          fi
+          echo "SCREENSHOT_BYTES=$SCREEN_BYTES"
+
+          adb logcat -d -v time > "$LOGCAT_FILE"
+
+          grep -E "(FATAL EXCEPTION|AndroidRuntime:.*${PACKAGE_NAME}|ANR in ${PACKAGE_NAME}|UnsatisfiedLinkError|NoClassDefFoundError|SIGSEGV.*${PACKAGE_NAME}|Process ${PACKAGE_NAME}.*has died|WIN DEATH:.*${PACKAGE_NAME})" "$LOGCAT_FILE" > "$CRASH_FILE" || true
+          CRASH_ERROR_COUNT="$(wc -l < "$CRASH_FILE" | tr -d ' ')"
+          if [ "$CRASH_ERROR_COUNT" -eq 0 ]; then
+            echo "None (0 FATAL EXCEPTION / ANR / native crash entries in logcat)" > "$CRASH_FILE"
+          fi
+
+          OVERALL_VERDICT="FAIL"
+          if [ "${SHA256_STATUS:-FAIL}" = "PASS" ] && \
+             [ "$INSTALL_EXIT_CODE" -eq 0 ] && \
+             [ "$AM_START_OK" = "True" ] && \
+             [ "$PROCESS_ALIVE" = "True" ] && \
+             [ "$PID_STABLE" = "True" ] && \
+             [ "$MEM_SAMPLES_OK" = "True" ] && \
+             [ "$CRASH_ERROR_COUNT" -eq 0 ]; then
+            OVERALL_VERDICT="PASS"
+          fi
+
+          cat <<REPORT > "$REPORT_FILE"
+          ========================================================================
+          YGTDesk Clean Android 14 Emulator Test Report (${RELEASE_TAG})
+          ========================================================================
+          VERDICT              : $OVERALL_VERDICT
+          Timestamp (UTC)      : $(date -u '+%Y-%m-%d %H:%M:%S') UTC
+          Runner Host          : ${RUNNER_HOST}
+          Emulator Target      : $EMU_INFO
+          Package / Version    : ${PACKAGE_NAME} v${APK_VERSION_NAME} (versionCode=${APK_VERSION_CODE})
+          Launchable Activity  : ${LAUNCHABLE_ACTIVITY}
+          APK Size             : ${APK_SIZE} bytes
+          APK SHA-256 Status   : ${SHA256_STATUS} (${APK_SHA256})
+          ADB Install          : ExitCode=$INSTALL_EXIT_CODE | Duration=${INSTALL_DURATION_SEC}s
+          Activity Launch      : AM_START_OK=$AM_START_OK | TotalTime=${LAUNCH_TOTAL_MS} ms
+          Process Alive (+8s)  : $PROCESS_ALIVE (PID=${INITIAL_PID:-NONE} | Stable=$PID_STABLE)
+          Screenshot Captured  : ${SCREEN_BYTES} bytes (emulator_screen.png)
+          Logcat Crash/ANR     : $CRASH_ERROR_COUNT
+
+          --- Memory Telemetry (3x 5s dumpsys meminfo Samples) ---
+          $(cat "$MEM_FILE")
+
+          --- Logcat Fatal / ANR / Native Crash Scan ---
+          $(cat "$CRASH_FILE")
+          ========================================================================
+          REPORT
+
+          {
+            echo "OVERALL_VERDICT=$OVERALL_VERDICT"
+            echo "INSTALL_EXIT_CODE=$INSTALL_EXIT_CODE"
+            echo "INSTALL_DURATION_SEC=$INSTALL_DURATION_SEC"
+            echo "AM_START_OK=$AM_START_OK"
+            echo "PROCESS_ALIVE=$PROCESS_ALIVE"
+            echo "CRASH_ERROR_COUNT=$CRASH_ERROR_COUNT"
+          } > "$RESULTS_ENV"
+          EOF
+          sed -i 's/^          //' "$WORK_DIR/run_android_test.sh"
+          chmod +x "$WORK_DIR/run_android_test.sh"
+
+      - name: "4. Run Clean Android 14 Emulator Test (API 34, 2GB RAM, Pixel 6)"
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          ram-size: 2048M
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash "$WORK_DIR/run_android_test.sh"
+
+      - name: "5. Publish Report & Summary"
+        if: always()
+        run: |
+          REPORT_FILE="$WORK_DIR/android_sandbox_report.txt"
+          if [ -f "$REPORT_FILE" ]; then
+            cat "$REPORT_FILE"
+            VERDICT_LINE="$(grep -m1 '^VERDICT' "$REPORT_FILE" | awk -F: '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2}')"
+            {
+              echo "## YGTDesk Clean Android 14 Emulator Test — **${VERDICT_LINE:-UNKNOWN}**"
+              echo ""
+              echo '```text'
+              cat "$REPORT_FILE"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::android_sandbox_report.txt was not generated."
+            if [ -f "$WORK_DIR/logcat_full.txt" ]; then
+              echo "=== Tail of logcat_full.txt ==="
+              tail -n 100 "$WORK_DIR/logcat_full.txt"
+            fi
+          fi
+
+      - name: "6. Upload Report, Logcat & Screenshot Artifact"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ygtdesk-android-clean-vm-report
+          path: |
+            ${{ runner.temp }}/ygtdesk_android_vm/android_sandbox_report.txt
+            ${{ runner.temp }}/ygtdesk_android_vm/logcat_full.txt
+            ${{ runner.temp }}/ygtdesk_android_vm/emulator_screen.png
+          if-no-files-found: warn
+
+      - name: "7. Enforce Verdict"
+        if: always()
+        run: |
+          if [ -f "$WORK_DIR/results.env" ]; then
+            source "$WORK_DIR/results.env"
+          else
+            OVERALL_VERDICT="FAIL"
+          fi
+          if [ "${OVERALL_VERDICT:-FAIL}" != "PASS" ]; then
+            echo "::error::Clean Android Emulator test FAILED (OVERALL_VERDICT=${OVERALL_VERDICT:-MISSING})"
+            exit 1
+          fi
+          echo "Clean Android Emulator test PASSED."
